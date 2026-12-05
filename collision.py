@@ -1,262 +1,121 @@
-import numpy as np
-import matplotlib.pyplot as plt
-from matplotlib.patches import Circle
-from matplotlib import animation
+"""Discs of different sizes moving in a box, colliding elastically with its
+walls and with each other, animated with Matplotlib."""
+
 from itertools import combinations
 
+import matplotlib.pyplot as plt
+import numpy as np
+from matplotlib.animation import FuncAnimation
+from matplotlib.patches import Circle
+
+
 class Particle:
-    """A class representing a two-dimensional particle."""
+    """A disc at position r, moving with velocity v, whose mass is
+    proportional to its area."""
 
-    def __init__(self, x, y, vx, vy, radius=0.01, styles=None):
-        """Initialize the particle's position, velocity, and radius.
-
-        Any key-value pairs passed in the styles dictionary will be passed
-        as arguments to Matplotlib's Circle patch constructor.
-
-        """
-
-        self.r = np.array((x, y))
-        self.v = np.array((vx, vy))
+    def __init__(self, r, v, radius):
+        self.r = np.array(r, dtype=float)
+        self.v = np.array(v, dtype=float)
         self.radius = radius
-        self.mass = self.radius**2
-
-        self.styles = styles
-        if not self.styles:
-            # Default circle styles
-            self.styles = {'edgecolor': 'b', 'fill': False}
-
-    # For convenience, map the components of the particle's position and
-    # velocity vector onto the attributes x, y, vx and vy.
-    @property
-    def x(self):
-        return self.r[0]
-    @x.setter
-    def x(self, value):
-        self.r[0] = value
-    @property
-    def y(self):
-        return self.r[1]
-    @y.setter
-    def y(self, value):
-        self.r[1] = value
-    @property
-    def vx(self):
-        return self.v[0]
-    @vx.setter
-    def vx(self, value):
-        self.v[0] = value
-    @property
-    def vy(self):
-        return self.v[1]
-    @vy.setter
-    def vy(self, value):
-        self.v[1] = value
+        # A density of 1/pi, so that the mass is the square of the radius.
+        self.mass = radius**2
 
     def overlaps(self, other):
-        """Does the circle of this Particle overlap that of other?"""
-
+        """Does this Particle overlap the Particle other?"""
         return np.hypot(*(self.r - other.r)) < self.radius + other.radius
 
-    def draw(self, ax):
-        """Add this Particle's Circle patch to the Matplotlib Axes ax."""
-
-        circle = Circle(xy=self.r, radius=self.radius, **self.styles)
-        ax.add_patch(circle)
-        return circle
-
     def advance(self, dt):
-        """Advance the Particle's position forward in time by dt."""
-
+        """Move the Particle for the time dt, and reflect it off the walls of
+        the box 0 <= x <= 1, 0 <= y <= 1."""
         self.r += self.v * dt
+        for k in (0, 1):    # the x and y components
+            # Reverse the velocity of a Particle that has reached a wall only
+            # if it is moving into the wall; one that is already moving away
+            # from it must be left to leave.
+            if ((self.r[k] < self.radius and self.v[k] < 0)
+                    or (self.r[k] > 1 - self.radius and self.v[k] > 0)):
+                self.v[k] = -self.v[k]
+
+    def kinetic_energy(self):
+        return 0.5 * self.mass * (self.v @ self.v)
+
+
+def collide(p1, p2):
+    """Change the velocities of the overlapping Particles p1 and p2 in an
+    elastic collision, if they are approaching each other; return True if
+    they collided."""
+    d = p1.r - p2.r
+    n = d / np.hypot(*d)    # the unit vector along the line of centres
+    approach = (p1.v - p2.v) @ n
+    if approach >= 0:
+        # Moving apart: they have already collided, at an earlier step.
+        return False
+    impulse = 2 * p1.mass * p2.mass / (p1.mass + p2.mass) * approach
+    p1.v -= impulse / p1.mass * n
+    p2.v += impulse / p2.mass * n
+    return True
+
 
 class Simulation:
-    """A class for a simple hard-circle molecular dynamics simulation.
+    """Particles moving in the box 0 <= x <= 1, 0 <= y <= 1."""
 
-    The simulation is carried out on a square domain: 0 <= x < 1, 0 <= y < 1.
-
-    """
-
-    ParticleClass = Particle
-
-    def __init__(self, n, radius=0.01, styles=None):
-        """Initialize the simulation with n Particles with radii radius.
-
-        radius can be a single value or a sequence with n values.
-
-        Any key-value pairs passed in the styles dictionary will be passed
-        as arguments to Matplotlib's Circle patch constructor when drawing
-        the Particles.
-
-        """
-
-        self.init_particles(n, radius, styles)
-        self.dt = 0.01
-
-    def place_particle(self, rad, styles):
-        # Choose x, y so that the Particle is entirely inside the
-        # domain of the simulation.
-        x, y = rad + (1 - 2*rad) * np.random.random(2)
-        # Choose a random velocity (within some reasonable range of
-        # values) for the Particle.
-        vr = 0.1 * np.sqrt(np.random.random()) + 0.05
-        vphi = 2*np.pi * np.random.random()
-        vx, vy = vr * np.cos(vphi), vr * np.sin(vphi)
-        particle = self.ParticleClass(x, y, vx, vy, rad, styles)
-        # Check that the Particle doesn't overlap one that's already
-        # been placed.
-        for p2 in self.particles:
-            if p2.overlaps(particle):
-                break
-        else:
-            self.particles.append(particle)
-            return True
-        return False
-
-    def init_particles(self, n, radius, styles=None):
-        """Initialize the n Particles of the simulation.
-
-        Positions and velocities are chosen randomly; radius can be a single
-        value or a sequence with n values.
-
-        """
-
-        try:
-            iterator = iter(radius)
-            assert n == len(radius)
-        except TypeError:
-            # r isn't iterable: turn it into a generator that returns the
-            # same value n times.
-            def r_gen(n, radius):
-                for i in range(n):
-                    yield radius
-            radius = r_gen(n, radius)
-
-        self.n = n
+    def __init__(self, radii, speeds=(0.2, 0.5), seed=None, max_tries=10000):
+        """Place a Particle of each of the radii at a random position at
+        which it overlaps none of those already placed, moving in a random
+        direction at a speed drawn uniformly from the range speeds."""
+        rng = np.random.default_rng(seed)
         self.particles = []
-        for i, rad in enumerate(radius):
-            # Try to find a random initial position for this particle.
-            while not self.place_particle(rad, styles):
-                pass
+        for radius in radii:
+            for _ in range(max_tries):
+                p = Particle(rng.uniform(radius, 1 - radius, 2), (0, 0),
+                             radius)
+                if not any(p.overlaps(q) for q in self.particles):
+                    break
+            else:
+                raise ValueError("no room for a Particle of radius"
+                                 f" {radius} after {max_tries} tries")
+            speed, phi = rng.uniform(*speeds), rng.uniform(0, 2 * np.pi)
+            p.v = speed * np.array((np.cos(phi), np.sin(phi)))
+            self.particles.append(p)
 
-    def change_velocities(self, p1, p2):
-        """
-        Particles p1 and p2 have collided elastically: update their
-        velocities.
+    def advance(self, dt):
+        """Advance the simulation by the time dt; return the pairs of
+        Particles that collided."""
+        for p in self.particles:
+            p.advance(dt)
+        # Test every pair of Particles: n(n - 1)/2 pairs for n Particles.
+        return [(p1, p2) for p1, p2 in combinations(self.particles, 2)
+                if p1.overlaps(p2) and collide(p1, p2)]
 
-        """
-        
-        m1, m2 = p1.mass, p2.mass
-        M = m1 + m2
-        r1, r2 = p1.r, p2.r
-        d = np.linalg.norm(r1 - r2)**2
-        v1, v2 = p1.v, p2.v
-        u1 = v1 - 2*m2 / M * np.dot(v1-v2, r1-r2) / d * (r1 - r2)
-        u2 = v2 - 2*m1 / M * np.dot(v2-v1, r2-r1) / d * (r2 - r1)
-        p1.v = u1
-        p2.v = u2
-
-    def handle_collisions(self):
-        """Detect and handle any collisions between the Particles.
-
-        When two Particles collide, they do so elastically: their velocities
-        change such that both energy and momentum are conserved.
-
-        """ 
-
-        # We're going to need a sequence of all of the pairs of particles when
-        # we are detecting collisions. combinations generates pairs of indexes
-        # into the self.particles list of Particles on the fly.
-        pairs = combinations(range(self.n), 2)
-        for i,j in pairs:
-            if self.particles[i].overlaps(self.particles[j]):
-                self.change_velocities(self.particles[i], self.particles[j])
-
-    def handle_boundary_collisions(self, p):
-        """Bounce the particles off the walls elastically."""
-
-        if p.x - p.radius < 0:
-            p.x = p.radius
-            p.vx = -p.vx
-        if p.x + p.radius > 1:
-            p.x = 1-p.radius
-            p.vx = -p.vx
-        if p.y - p.radius < 0:
-            p.y = p.radius
-            p.vy = -p.vy
-        if p.y + p.radius > 1:
-            p.y = 1-p.radius
-            p.vy = -p.vy
-
-    def apply_forces(self):
-        """Override this method to accelerate the particles."""
-        pass
-
-    def advance_animation(self):
-        """Advance the animation by dt, returning the updated Circles list."""
-
-        for i, p in enumerate(self.particles):
-            p.advance(self.dt)
-            self.handle_boundary_collisions(p)
-            self.circles[i].center = p.r
-        self.handle_collisions()
-        self.apply_forces()
-        return self.circles
-
-    def advance(self):
-        """Advance the animation by dt."""
-        for i, p in enumerate(self.particles):
-            p.advance(self.dt)
-            self.handle_boundary_collisions(p)
-        self.handle_collisions()
-        self.apply_forces()
-
-    def init(self):
-        """Initialize the Matplotlib animation."""
-
-        self.circles = []
-        for particle in self.particles:
-            self.circles.append(particle.draw(self.ax))
-        return self.circles
-
-    def animate(self, i):
-        """The function passed to Matplotlib's FuncAnimation routine."""
-
-        self.advance_animation()
-        return self.circles
-
-    def setup_animation(self):
-        self.fig, self.ax = plt.subplots()
-        for s in ['top','bottom','left','right']:
-            self.ax.spines[s].set_linewidth(2)
-        self.ax.set_aspect('equal', 'box')
-        self.ax.set_xlim(0, 1)
-        self.ax.set_ylim(0, 1)
-        self.ax.xaxis.set_ticks([])
-        self.ax.yaxis.set_ticks([])
-
-    def save_or_show_animation(self, anim, save, filename='collision.mp4'):
-        if save:
-            Writer = animation.writers['ffmpeg']
-            writer = Writer(fps=10, bitrate=1800)
-            anim.save(filename, writer=writer)
-        else:
-            plt.show()
-
-    def do_animation(self, save=False, interval=1, filename='collision.mp4'):
-        """Set up and carry out the animation of the molecular dynamics.
-
-        To save the animation as a MP4 movie, set save=True.
-        """
-
-        self.setup_animation()
-        anim = animation.FuncAnimation(self.fig, self.animate,
-                init_func=self.init, frames=800, interval=interval, blit=True)
-        self.save_or_show_animation(anim, save, filename)
+    def kinetic_energy(self):
+        return sum(p.kinetic_energy() for p in self.particles)
 
 
-if __name__ == '__main__':
-    nparticles = 20
-    radii = np.random.random(nparticles)*0.03+0.02
-    styles = {'edgecolor': 'C0', 'linewidth': 2, 'fill': None}
-    sim = Simulation(nparticles, radii, styles)
-    sim.do_animation(save=False)
+def animate(sim, dt=0.0025, steps_per_frame=20, frames=2000):
+    """A Matplotlib animation of the Simulation sim, with steps_per_frame
+    steps of dt between frames, shown in real time."""
+    fig, ax = plt.subplots(layout="constrained")
+    ax.set(xlim=(0, 1), ylim=(0, 1), aspect="equal", xticks=[], yticks=[])
+    circles = [ax.add_patch(Circle(p.r, p.radius, fill=False, ec="C0",
+                                   lw=1.5)) for p in sim.particles]
+
+    def update(frame):
+        for _ in range(steps_per_frame):
+            sim.advance(dt)
+        for circle, p in zip(circles, sim.particles):
+            circle.set_center(p.r.copy())
+        return circles
+
+    return FuncAnimation(fig, update, frames=frames,
+                         interval=1000 * dt * steps_per_frame, blit=True)
+
+
+if __name__ == "__main__":
+    rng = np.random.default_rng(42)
+    sim = Simulation(radii=rng.uniform(0.02, 0.05, 50), seed=42)
+    energy = sim.kinetic_energy()
+    anim = animate(sim)
+    # To save the animation instead: anim.save("collision.gif", fps=20)
+    plt.show()
+    print("Relative change in the kinetic energy:"
+          f" {sim.kinetic_energy() / energy - 1:.1e}")
